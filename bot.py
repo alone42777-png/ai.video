@@ -10,7 +10,9 @@ from datetime import datetime, timezone
 
 import requests
 from runwayml import RunwayML, TaskFailedError
-from telegram import Update
+
+from telegram import Update, InputFile
+from telegram.error import TelegramError, BadRequest
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -19,9 +21,9 @@ from telegram.ext import (
     filters,
 )
 
-# ==================================================
-# CONFIGURATION
-# ==================================================
+# =====================================================
+# CONFIG
+# =====================================================
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 RUNWAY_API_KEY = os.getenv("RUNWAYML_API_SECRET", "").strip()
@@ -36,48 +38,39 @@ MAX_VIDEO_SIZE = 49 * 1024 * 1024
 
 DATABASE_FILE = "bot_users.db"
 
-# Maximum number of simultaneous video jobs
 VIDEO_SEMAPHORE = asyncio.Semaphore(2)
 
-
-# ==================================================
+# =====================================================
 # LOGGING
-# ==================================================
+# =====================================================
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout)
-    ],
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 
 logger = logging.getLogger("ai_video_bot")
 
-
-# ==================================================
-# CHECK SECRETS
-# ==================================================
+# =====================================================
+# REQUIRED SECRETS
+# =====================================================
 
 if not BOT_TOKEN:
-    raise RuntimeError("Missing TELEGRAM_BOT_TOKEN")
+    raise RuntimeError("Missing TELEGRAM_BOT_TOKEN secret")
 
 if not RUNWAY_API_KEY:
-    raise RuntimeError("Missing RUNWAYML_API_SECRET")
+    raise RuntimeError("Missing RUNWAYML_API_SECRET secret")
 
-
-# ==================================================
+# =====================================================
 # RUNWAY CLIENT
-# ==================================================
+# =====================================================
 
-runway_client = RunwayML(
-    api_key=RUNWAY_API_KEY
-)
+runway_client = RunwayML(api_key=RUNWAY_API_KEY)
 
-
-# ==================================================
-# DATABASE / DAILY LIMIT
-# ==================================================
+# =====================================================
+# DATABASE
+# =====================================================
 
 def initialize_database():
     with sqlite3.connect(DATABASE_FILE) as db:
@@ -89,7 +82,6 @@ def initialize_database():
                 PRIMARY KEY (user_id, usage_date)
             )
         """)
-
         db.commit()
 
 
@@ -104,17 +96,11 @@ def check_and_use_limit(user_id: int) -> bool:
         """, (user_id, today))
 
         row = db.execute("""
-            SELECT count
-            FROM usage
+            SELECT count FROM usage
             WHERE user_id = ? AND usage_date = ?
         """, (user_id, today)).fetchone()
 
-        if row is None:
-            return False
-
-        current_count = row[0]
-
-        if current_count >= DAILY_LIMIT:
+        if row is None or row[0] >= DAILY_LIMIT:
             return False
 
         db.execute("""
@@ -127,10 +113,19 @@ def check_and_use_limit(user_id: int) -> bool:
 
     return True
 
+# =====================================================
+# SAFE STATUS UPDATE
+# =====================================================
 
-# ==================================================
+async def safe_edit(message, text: str):
+    try:
+        await message.edit_text(text)
+    except TelegramError:
+        logger.exception("Could not edit status message")
+
+# =====================================================
 # TELEGRAM COMMANDS
-# ==================================================
+# =====================================================
 
 async def start(
     update: Update,
@@ -147,7 +142,7 @@ async def start(
         "نموونە:\n"
         "سەیارەیەکی سپۆرتی لە شەقامێکی باراناوی "
         "هەولێر بە شەو دەڕوات.\n\n"
-        "⏳ دروستکردنی ڤیدیۆ چەند خولەک دەخایەنێت.\n"
+        "⏳ تکایە چاوەڕێ بکە تا ڤیدیۆکە دروست دەبێت.\n"
         f"📌 سنوور: {DAILY_LIMIT} ڤیدیۆ لە ڕۆژێکدا."
     )
 
@@ -160,17 +155,15 @@ async def help_command(
 
     if message:
         await message.reply_text(
-            "پرۆمپتێکی ڕوون بنووسە و بنێرە.\n"
-            "Bot ڤیدیۆکە دروست دەکات و بۆت دەنێرێت."
+            "پرۆمپتی ڤیدیۆکەت بە کوردی بنووسە و بنێرە."
         )
 
-
-# ==================================================
-# RUNWAY VIDEO GENERATION
-# ==================================================
+# =====================================================
+# RUNWAY GENERATION
+# =====================================================
 
 def generate_video(prompt: str) -> str:
-    logger.info("Starting Runway video task")
+    logger.info("RUNWAY: starting task")
 
     task = runway_client.text_to_video.create(
         model=MODEL,
@@ -180,26 +173,19 @@ def generate_video(prompt: str) -> str:
     ).wait_for_task_output()
 
     if not task.output:
-        raise RuntimeError(
-            "Runway task completed without video output"
-        )
+        raise RuntimeError("Runway returned empty output")
 
     video_url = task.output[0]
 
-    logger.info("Runway task completed successfully")
-
+    logger.info("RUNWAY: task completed")
     return video_url
 
+# =====================================================
+# DOWNLOAD
+# =====================================================
 
-# ==================================================
-# DOWNLOAD VIDEO
-# ==================================================
-
-def download_video(
-    video_url: str,
-    destination: str,
-):
-    logger.info("Downloading generated video")
+def download_video(video_url: str, destination: str):
+    logger.info("DOWNLOAD: starting")
 
     total_size = 0
 
@@ -211,7 +197,7 @@ def download_video(
 
         response.raise_for_status()
 
-        with open(destination, "wb") as video_file:
+        with open(destination, "wb") as file:
             for chunk in response.iter_content(
                 chunk_size=1024 * 1024
             ):
@@ -222,20 +208,40 @@ def download_video(
 
                 if total_size > MAX_VIDEO_SIZE:
                     raise RuntimeError(
-                        "Video exceeds Telegram upload size limit"
+                        "Video is over Telegram upload size limit"
                     )
 
-                video_file.write(chunk)
+                file.write(chunk)
 
-    logger.info(
-        "Video downloaded: %s bytes",
-        total_size,
-    )
+    logger.info("DOWNLOAD: completed (%s bytes)", total_size)
 
+# =====================================================
+# ERROR DETAILS
+# =====================================================
 
-# ==================================================
-# HANDLE USER PROMPTS
-# ==================================================
+def get_error_details(error: Exception) -> str:
+    details = [
+        f"Type: {type(error).__name__}",
+        f"Message: {str(error)}",
+    ]
+
+    status_code = getattr(error, "status_code", None)
+    if status_code is not None:
+        details.append(f"HTTP status: {status_code}")
+
+    body = getattr(error, "body", None)
+    if body is not None:
+        details.append(f"API body: {body}")
+
+    task_details = getattr(error, "task_details", None)
+    if task_details is not None:
+        details.append(f"Task details: {task_details}")
+
+    return "\n".join(details)
+
+# =====================================================
+# HANDLE PROMPT
+# =====================================================
 
 async def handle_prompt(
     update: Update,
@@ -250,10 +256,7 @@ async def handle_prompt(
     prompt = message.text.strip()
     user_id = user.id
 
-    logger.info(
-        "Prompt received from Telegram user_id=%s",
-        user_id,
-    )
+    logger.info("PROMPT: received from user_id=%s", user_id)
 
     if len(prompt) < 5:
         await message.reply_text(
@@ -269,34 +272,56 @@ async def handle_prompt(
 
     if not check_and_use_limit(user_id):
         await message.reply_text(
-            "⛔ سنووری ڤیدیۆی ئەمڕۆت تەواو بوو.\n"
-            "سبەی دووبارە هەوڵ بدەوە."
+            "⛔ سنووری ڤیدیۆی ئەمڕۆت تەواو بوو."
         )
         return
 
     status = await message.reply_text(
         "🎬 پرۆمپتەکەت وەرگیرا.\n"
-        "Runway ڤیدیۆکە دروست دەکات...\n"
-        "تکایە چاوەڕێ بکە."
+        "Runway ڤیدیۆکە دروست دەکات..."
     )
 
     async with VIDEO_SEMAPHORE:
+        # Stage 1: Runway
         try:
-            logger.info("Calling Runway API")
+            logger.info("STAGE 1: Runway request")
 
             video_url = await asyncio.to_thread(
                 generate_video,
                 prompt,
             )
 
-            await status.edit_text(
-                "✅ ڤیدیۆکە دروست بوو.\n"
-                "ئێستا دایدەگرم..."
-            )
+        except TaskFailedError as error:
+            logger.exception("RUNWAY TASK FAILED")
 
+            await safe_edit(
+                status,
+                "❌ Runway task شکستی هێنا.\n\n"
+                + get_error_details(error)[:1800],
+            )
+            return
+
+        except Exception as error:
+            logger.exception("RUNWAY API ERROR")
+
+            await safe_edit(
+                status,
+                "❌ هەڵە لە Runway API.\n\n"
+                + get_error_details(error)[:1800],
+            )
+            return
+
+        # Stage 2: Download
+        await safe_edit(
+            status,
+            "✅ ڤیدیۆ دروست بوو.\n"
+            "ئێستا دایدەگرم...",
+        )
+
+        try:
             with tempfile.TemporaryDirectory() as folder:
                 video_path = str(
-                    Path(folder) / "generated_video.mp4"
+                    Path(folder) / "ai_video.mp4"
                 )
 
                 await asyncio.to_thread(
@@ -305,66 +330,84 @@ async def handle_prompt(
                     video_path,
                 )
 
-                await status.edit_text(
-                    "📤 ڤیدیۆکە دەنێردرێت..."
+                # Stage 3: Telegram upload
+                await safe_edit(
+                    status,
+                    "📤 ڤیدیۆکە بۆ Telegram دەنێردرێت...",
                 )
 
-                with open(video_path, "rb") as video:
-                    await message.reply_video(
-                        video=video,
-                        caption="🎥 ڤیدیۆی AI ـی تۆ",
-                        supports_streaming=True,
+                try:
+                    with open(video_path, "rb") as file:
+                        video_input = InputFile(
+                            file,
+                            filename="ai_video.mp4",
+                        )
+
+                        await message.reply_video(
+                            video=video_input,
+                            caption="🎥 ڤیدیۆی AI ـی تۆ",
+                            supports_streaming=True,
+                            read_timeout=300,
+                            write_timeout=300,
+                        )
+
+                except BadRequest as error:
+                    logger.exception("TELEGRAM BAD REQUEST")
+
+                    await safe_edit(
+                        status,
+                        "❌ Telegram ڤیدیۆکەی قبوڵ نەکرد.\n\n"
+                        + get_error_details(error)[:1800],
                     )
+                    return
 
-            await status.delete()
+                except TelegramError as error:
+                    logger.exception("TELEGRAM UPLOAD ERROR")
 
-            logger.info(
-                "Video delivered to user_id=%s",
-                user_id,
+                    await safe_edit(
+                        status,
+                        "❌ هەڵە لە ناردنی ڤیدیۆ بۆ Telegram.\n\n"
+                        + get_error_details(error)[:1800],
+                    )
+                    return
+
+            await safe_edit(
+                status,
+                "✅ ڤیدیۆکە بە سەرکەوتوویی نێردرا!",
             )
 
-        except TaskFailedError:
-            logger.exception("Runway task failed")
-
-            await status.edit_text(
-                "❌ Runway نەیتوانی ڤیدیۆکە دروست بکات.\n"
-                "مۆدێل، Credit یان پرۆمپتەکە بپشکنە."
-            )
+            logger.info("SUCCESS: delivered to user_id=%s", user_id)
 
         except Exception as error:
-            logger.exception(
-                "Unexpected video generation error"
+            logger.exception("DOWNLOAD OR FILE ERROR")
+
+            await safe_edit(
+                status,
+                "❌ هەڵە لە داگرتنی ڤیدیۆ.\n\n"
+                + get_error_details(error)[:1800],
             )
 
-            await status.edit_text(
-                "⚠️ دروستکردنی ڤیدیۆ شکستی هێنا.\n\n"
-                f"هۆکاری هەڵە: {type(error).__name__}\n"
-                "تکایە Log ـی GitHub Actions بپشکنە."
-            )
-
-
-# ==================================================
+# =====================================================
 # TELEGRAM ERROR HANDLER
-# ==================================================
+# =====================================================
 
 async def telegram_error_handler(
     update: object,
     context: ContextTypes.DEFAULT_TYPE,
 ):
     logger.error(
-        "Telegram update error",
+        "TELEGRAM UPDATE ERROR",
         exc_info=context.error,
     )
 
-
-# ==================================================
+# =====================================================
 # MAIN
-# ==================================================
+# =====================================================
 
 def main():
     initialize_database()
 
-    logger.info("Initializing Telegram AI Video Bot")
+    logger.info("Starting Telegram AI Video Bot")
 
     app = (
         Application.builder()
@@ -372,13 +415,8 @@ def main():
         .build()
     )
 
-    app.add_handler(
-        CommandHandler("start", start)
-    )
-
-    app.add_handler(
-        CommandHandler("help", help_command)
-    )
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
 
     app.add_handler(
         MessageHandler(
@@ -387,11 +425,9 @@ def main():
         )
     )
 
-    app.add_error_handler(
-        telegram_error_handler
-    )
+    app.add_error_handler(telegram_error_handler)
 
-    logger.info("Bot is starting with polling")
+    logger.info("Bot is running with polling")
 
     app.run_polling(
         bootstrap_retries=-1,
