@@ -1,0 +1,32 @@
+
+name: Runway AI Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "Video prompt"
+        required: true
+        type: string
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Generate video
+        env:
+          RUNWAY_API_KEY: ${{ secrets.RUNWAYML_API_SECRET }}
+          VIDEO_PROMPT: ${{ inputs.prompt }}
+        run: python video.py
