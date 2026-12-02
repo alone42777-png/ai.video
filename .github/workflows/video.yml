@@ -1,17 +1,13 @@
 
-name: Runway AI Video
+name: Start Telegram AI Video Bot
 
 on:
   workflow_dispatch:
-    inputs:
-      prompt:
-        description: "Video prompt"
-        required: true
-        type: string
 
 jobs:
-  generate:
+  start-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     steps:
       - name: Checkout repository
@@ -22,11 +18,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
-        run: pip install requests
+      - name: Install requirements
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
-      - name: Generate video
+      - name: Start Telegram Bot
         env:
-          RUNWAY_API_KEY: ${{ secrets.RUNWAYML_API_SECRET }}
-          VIDEO_PROMPT: ${{ inputs.prompt }}
-        run: python video.py
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          RUNWAYML_API_SECRET: ${{ secrets.RUNWAYML_API_SECRET }}
+        run: python bot.py
